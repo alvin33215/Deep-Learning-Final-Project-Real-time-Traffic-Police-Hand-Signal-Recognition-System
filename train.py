@@ -1,11 +1,3 @@
-# train_lstm_gesture.py
-# 固定 class_names 順序訓練 LSTM（手臂關節序列）
-# + Learning Curve (loss/acc) 圖
-# + Confusion Matrix 圖（最後用最佳模型輸出）
-#
-# 需額外安裝：
-#   pip install matplotlib
-
 import os
 import glob
 import json
@@ -54,11 +46,16 @@ class CFG:
     batch_size: int = 32
     lr: float = 1e-5
     weight_decay: float = 1e-4
-    epochs: int = 150
+    epochs: int = 200
+
+    # ====== 固定步數降學習率（StepLR）======
+    lr_step: int = 100          # 每 100 個 epoch 降一次學習率
+    lr_gamma: float = 0.1       # 每次乘上 0.1
+    # ======================================
 
     # model
     hidden: int = 512
-    layers: int = 3
+    layers: int = 2
     dropout: float = 0.2
     bidirectional: bool = False
 
@@ -66,11 +63,12 @@ class CFG:
 
     # outputs
     out_dir: str = "checkpoints"
-    curve_png: str = "learning_curve.png"
-    cm_png: str = "confusion_matrix.png"
+    curve_png: str = "learning_curve_2.png"
+    cm_png: str = "confusion_matrix_2.png"
 
 
 def set_seed(seed):
+    """固定隨機種子，讓訓練結果較可重現"""
     import random
     random.seed(seed)
     np.random.seed(seed)
@@ -100,6 +98,7 @@ class PoseSeqDataset(Dataset):
 
 
 def collate_fn(batch, max_len):
+    """把不同長度序列 pad 到同一長度，並回傳 lengths 供 LSTM pack 使用"""
     xs, ys = zip(*batch)
     lengths = [min(x.shape[0], max_len) for x in xs]
     B = len(xs)
@@ -141,11 +140,13 @@ class LSTMClassifier(nn.Module):
         )
 
     def forward(self, x, lengths):
+        # 用 pack_padded_sequence 避免 pad 部分影響 LSTM 計算
         packed = nn.utils.rnn.pack_padded_sequence(
             x, lengths.cpu(), batch_first=True, enforce_sorted=False
         )
         _, (h_n, _) = self.lstm(packed)
 
+        # 取最後一層 hidden state 作分類
         if self.bidirectional:
             h = torch.cat([h_n[-2], h_n[-1]], dim=1)
         else:
@@ -158,6 +159,7 @@ class LSTMClassifier(nn.Module):
 # Load data paths
 # =============================
 def collect_paths(root):
+    """依 class_names 的固定順序收集資料路徑與 label"""
     paths = []
     labels = []
     for cname in class_names:
@@ -183,7 +185,10 @@ def train_epoch(model, loader, opt, criterion, device):
         logits = model(x, lengths)
         loss = criterion(logits, y)
         loss.backward()
+
+        # 防止梯度爆炸
         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+
         opt.step()
 
         loss_sum += loss.item() * y.size(0)
@@ -221,11 +226,17 @@ def eval_epoch(model, loader, criterion, device):
 
 
 # =============================
-# Plot helpers
+# Plot helpers（補回來）
 # =============================
 def plot_learning_curve(out_path, history):
+    """
+    繪製 learning curve：
+    1) loss 曲線（train/val）
+    2) accuracy 曲線（train/val）
+    """
     epochs = np.arange(1, len(history["train_loss"]) + 1)
 
+    # Loss curve
     plt.figure()
     plt.plot(epochs, history["train_loss"], label="train_loss")
     plt.plot(epochs, history["val_loss"], label="val_loss")
@@ -237,6 +248,7 @@ def plot_learning_curve(out_path, history):
     plt.savefig(out_path)
     plt.close()
 
+    # Acc curve
     out_path2 = out_path.replace(".png", "_acc.png")
     plt.figure()
     plt.plot(epochs, history["train_acc"], label="train_acc")
@@ -253,6 +265,7 @@ def plot_learning_curve(out_path, history):
 
 
 def plot_confusion_matrix(out_path, cm, labels):
+    """繪製 confusion matrix 圖（含數字標註）"""
     plt.figure(figsize=(9, 7))
     plt.imshow(cm, interpolation="nearest")
     plt.title("Confusion Matrix")
@@ -312,18 +325,16 @@ def main():
         collate_fn=lambda b: collate_fn(b, cfg.max_len),
     )
 
-    input_dim = 30
-
     model = LSTMClassifier(
-        input_dim,
-        cfg.hidden,
+        input_dim=30,
+        hidden=cfg.hidden,
         num_classes=len(class_names),
         layers=cfg.layers,
         dropout=cfg.dropout,
         bidirectional=cfg.bidirectional,
     ).to(cfg.device)
 
-    # class weight（避免 clear 過多）
+    # class weight（避免 clear 類別過多）
     counts = np.bincount(y_tr, minlength=len(class_names))
     weights = counts.sum() / np.maximum(counts, 1)
     weights = weights / weights.mean()
@@ -331,10 +342,22 @@ def main():
         weight=torch.tensor(weights, dtype=torch.float32).to(cfg.device)
     )
 
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    # Optimizer
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
+    )
+
+    # ====== 固定步數降學習率（StepLR）======
+    # 每 lr_step 個 epoch，learning rate *= lr_gamma
+    scheduler = torch.optim.lr_scheduler.StepLR(
+        opt,
+        step_size=cfg.lr_step,
+        gamma=cfg.lr_gamma,
+    )
+    # ======================================
 
     best_acc = 0.0
-    best_ckpt_path = os.path.join(cfg.out_dir, "best_lstm.pt")
+    best_ckpt_path = os.path.join(cfg.out_dir, "lstm_2.pt")
 
     history = {
         "train_loss": [],
@@ -345,7 +368,14 @@ def main():
 
     for ep in range(1, cfg.epochs + 1):
         tr_loss, tr_acc = train_epoch(model, train_loader, opt, criterion, cfg.device)
-        te_loss, te_acc, y_true, y_pred = eval_epoch(model, test_loader, criterion, cfg.device)
+        te_loss, te_acc, y_true, y_pred = eval_epoch(
+            model, test_loader, criterion, cfg.device
+        )
+
+        # ====== 每個 epoch 結束後更新 learning rate ======
+        scheduler.step()
+        current_lr = scheduler.get_last_lr()[0]
+        # ==================================================
 
         history["train_loss"].append(tr_loss)
         history["train_acc"].append(tr_acc)
@@ -354,6 +384,7 @@ def main():
 
         print(
             f"Epoch {ep:03d} | "
+            f"LR {current_lr:.2e} | "
             f"train loss {tr_loss:.4f} acc {tr_acc:.3f} | "
             f"val loss {te_loss:.4f} acc {te_acc:.3f}"
         )
@@ -378,11 +409,14 @@ def main():
     # 2) 用最佳模型重新在 test set 產生 confusion matrix（避免最後 epoch 不是最佳）
     ckpt = torch.load(best_ckpt_path, map_location=cfg.device)
     model.load_state_dict(ckpt["model"])
-    te_loss, te_acc, y_true, y_pred = eval_epoch(model, test_loader, criterion, cfg.device)
+    te_loss, te_acc, y_true, y_pred = eval_epoch(
+        model, test_loader, criterion, cfg.device
+    )
 
     print("\nBest test accuracy:", te_acc)
     print("\nClassification report:")
     print(classification_report(y_true, y_pred, target_names=class_names))
+
     cm = confusion_matrix(y_true, y_pred)
 
     # 3) 畫 confusion matrix 圖
